@@ -29,3 +29,10 @@ DEFAULT_USE_TIME_OFFSET = True
 # ourselves.
 CONNECT_TIMEOUT = 10
 DATA_TIMEOUT = 20
+
+# Delays, in seconds, between retry connection attempts after an
+# advertisement-triggered session produced no measurements. The scale only
+# stays connectable for ~1 minute after someone steps on it, so the retries
+# are bounded to fit inside that window (the initial session already takes a
+# few seconds, so effective offsets are ~+12 s to ~+44 s after stepping on).
+RETRY_DELAYS = (10, 20, 30, 40)

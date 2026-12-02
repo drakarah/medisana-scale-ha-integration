@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from collections.abc import Callable
+from datetime import datetime, timedelta
 
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
@@ -24,6 +25,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
@@ -34,6 +36,7 @@ from .const import (
     CONNECT_TIMEOUT,
     DATA_TIMEOUT,
     DOMAIN,
+    RETRY_DELAYS,
 )
 from .parser import (
     BodyData,
@@ -71,6 +74,7 @@ class MedisanaBS444Coordinator(DataUpdateCoordinator[dict[int, UserMeasurement]]
         self.data = {}
 
         self._connect_lock = asyncio.Lock()
+        self._retry_cancels: list[Callable[[], None]] = []
         self._unregister_callback: callback | None = None
 
     @callback
@@ -87,6 +91,7 @@ class MedisanaBS444Coordinator(DataUpdateCoordinator[dict[int, UserMeasurement]]
     @callback
     def async_stop(self) -> None:
         """Stop listening for advertisements."""
+        self._cancel_retries()
         if self._unregister_callback is not None:
             _LOGGER.debug("Unregistering Bluetooth advertisement callback for %s", self.address)
             self._unregister_callback()
@@ -115,7 +120,47 @@ class MedisanaBS444Coordinator(DataUpdateCoordinator[dict[int, UserMeasurement]]
             return
         self.hass.async_create_task(self._async_connect_and_read())
 
-    async def _async_connect_and_read(self) -> None:
+    @callback
+    def _cancel_retries(self) -> None:
+        """Cancel any pending retry connection timers."""
+        if self._retry_cancels:
+            _LOGGER.debug(
+                "Cancelling %d pending connection retry timer(s) for %s",
+                len(self._retry_cancels),
+                self.address,
+            )
+        for cancel in self._retry_cancels:
+            cancel()
+        self._retry_cancels = []
+
+    @callback
+    def _schedule_retries(self) -> None:
+        """Schedule bounded connection retries within the scale's ~1 minute window."""
+        self._cancel_retries()
+        _LOGGER.debug(
+            "Scheduling %d connection retries for %s in %s s",
+            len(RETRY_DELAYS),
+            self.address,
+            list(RETRY_DELAYS),
+        )
+        for delay in RETRY_DELAYS:
+            self._retry_cancels.append(
+                async_call_later(
+                    self.hass, timedelta(seconds=delay), self._async_retry_connect
+                )
+            )
+
+    async def _async_retry_connect(self, now: datetime | None = None) -> None:
+        """Retry a full session after an empty one ended.
+
+        ``async_call_later`` invokes the scheduled action with the current
+        time as its sole argument in recent Home Assistant versions; the
+        timestamp is not needed here.
+        """
+        _LOGGER.debug("Retry connection attempt for %s", self.address)
+        await self._async_connect_and_read(is_retry=True)
+
+    async def _async_connect_and_read(self, *, is_retry: bool = False) -> None:
         """Connect to the scale, read its data and update listeners."""
         _LOGGER.debug("Waiting for connect lock for %s", self.address)
         async with self._connect_lock:
@@ -145,6 +190,7 @@ class MedisanaBS444Coordinator(DataUpdateCoordinator[dict[int, UserMeasurement]]
                 _LOGGER.debug("Releasing connect lock for %s", self.address)
 
         if measurements:
+            self._cancel_retries()
             _LOGGER.debug(
                 "Session with %s produced measurements for users: %s",
                 self.address,
@@ -155,6 +201,8 @@ class MedisanaBS444Coordinator(DataUpdateCoordinator[dict[int, UserMeasurement]]
             self.async_set_updated_data(merged)
         else:
             _LOGGER.debug("Session with %s produced no measurements", self.address)
+            if not is_retry:
+                self._schedule_retries()
 
     async def _async_do_session(
         self, ble_device: BLEDevice
